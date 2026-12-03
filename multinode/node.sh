@@ -39,16 +39,32 @@ else
 fi
 
 PREFIX_ARGS=(--no-enable-prefix-caching)
-[ "${PREFIX_CACHING:-0}" = "1" ] && PREFIX_ARGS=(--enable-prefix-caching)
+if [ "${PREFIX_CACHING:-0}" = "1" ]; then
+  PREFIX_ARGS=(--enable-prefix-caching)
+  if [ -n "${PREFIX_RETENTION_INTERVAL:-}" ] && [ "${PREFIX_RETENTION_INTERVAL}" != "0" ]; then
+    if [ "${MAX_BATCHED_TOKENS:-1536}" -gt 3072 ]; then
+      echo "ABORT: MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS} > 3072 is unsafe with PREFIX_RETENTION_INTERVAL" >&2
+      exit 2
+    fi
+    PREFIX_ARGS+=(--prefix-cache-retention-interval "$PREFIX_RETENTION_INTERVAL" --enable-prompt-tokens-details)
+  fi
+fi
 
 VISION_ARGS=(--language-model-only)
 if [ "${VISION:-0}" = "1" ]; then
   VISION_ARGS=(--limit-mm-per-prompt "{\"image\":${VISION_MAX_IMAGES:-8}}")
 fi
 
+# Per-rank host-RAM KV offload size (KV_OFFLOAD_GIB_LIST overrides scalar KV_OFFLOAD_GIB)
+OFFLOAD_THIS="${KV_OFFLOAD_GIB:-0}"
+if [ -n "${KV_OFFLOAD_GIB_LIST:-}" ]; then
+  IFS="," read -r -a OFFLOAD_ARR <<< "$KV_OFFLOAD_GIB_LIST"
+  [ "${#OFFLOAD_ARR[@]}" = "$NN" ] || { echo "KV_OFFLOAD_GIB_LIST has ${#OFFLOAD_ARR[@]} entries, expected $NN" >&2; exit 2; }
+  OFFLOAD_THIS="${OFFLOAD_ARR[$NR]}"
+fi
 OFFLOAD_ARGS=()
-if [ -n "${KV_OFFLOAD_GIB:-}" ] && [ "${KV_OFFLOAD_GIB}" != "0" ]; then
-  OFFLOAD_ARGS=(--kv-offloading-size "$KV_OFFLOAD_GIB")
+if [ -n "$OFFLOAD_THIS" ] && [ "$OFFLOAD_THIS" != "0" ]; then
+  OFFLOAD_ARGS=(--kv-offloading-size "$OFFLOAD_THIS")
 fi
 
 SPEC_ARGS=()
@@ -62,6 +78,11 @@ IB_ARGS=()
 
 IO_ARGS=()
 [ -n "${NVME_READ_CAP:-}" ] && IO_ARGS=(--device-read-bps "$NVME_READ_CAP")
+
+# Optional per-rank extra docker env flags from host.env or environment (e.g. EXTRA_DOCKER_ENV_R3="-e NCCL_P2P_DISABLE=1")
+RANK_ENV_VAR="EXTRA_DOCKER_ENV_R${NR}"
+# shellcheck disable=SC2206
+RANK_ENV_ARR=(${!RANK_ENV_VAR:-})
 
 KVB="$(python3 -c "print(int(float('$KVGIB') * 2**30))")"
 PRE="export VIRTUAL_ENV='$VENV' PATH='$VENV/bin:$CUDA_HOME_C/bin':\"\$PATH\"; exec '$VENV/bin/python' -m vllm.entrypoints.cli.main serve \"\$@\""
@@ -92,6 +113,7 @@ CMD=(
   -e "CUDA_CACHE_PATH=$CACHE/cuda-jit"
   -e CUDA_CACHE_MAXSIZE=4294967296
   "${ENGINE_ENV[@]}"
+  "${RANK_ENV_ARR[@]}"
   -v "$TREE:$TREE:ro"
   -v "$ENVD:$ENVD:ro"
   -v "$VIEWS_ROOT:$VIEWS_ROOT:ro"
@@ -121,19 +143,19 @@ CMD=(
 )
 
 if [ "${DRYRUN:-0}" = "1" ]; then
-  echo "[DRYRUN rank $NR/$NN on $MY_IP GPUs=$GPUS VIEW=$VIEW KVGIB=$KVGIB]"
+  echo "[DRYRUN rank $NR/$NN on $MY_IP GPUs=$GPUS VIEW=$VIEW KVGIB=$KVGIB OFFLOAD=${OFFLOAD_THIS}G]"
   [ -d "$TREE/vllm" ] || { echo "  MISSING $TREE/vllm" >&2; exit 1; }
   [ -x "$VENV/bin/python" ] || { echo "  MISSING $VENV/bin/python" >&2; exit 1; }
   [ -s "$VIEW/k31q_manifest.json" ] || { echo "  MISSING $VIEW/k31q_manifest.json" >&2; exit 1; }
-  printf '  %q' "${CMD[@]}"
+  printf "  %q" "${CMD[@]}"
   echo
   exit 0
 fi
 
 mkdir -p "$CACHE" "$LOGS"
-if docker ps -a --format '{{.Names}}' | grep -qx "$CNAME"; then
+if docker ps -a --format "{{.Names}}" | grep -qx "$CNAME"; then
   echo "Container $CNAME already exists; run multinode/down.sh first." >&2
   exit 2
 fi
 "${CMD[@]}"
-echo "Started $CNAME on $MY_IP (GPUs $GPUS, view $VIEW)"
+echo "Started $CNAME on $MY_IP (GPUs $GPUS, view $VIEW, offload ${OFFLOAD_THIS}G)"
